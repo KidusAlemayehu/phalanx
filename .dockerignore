@@ -1,0 +1,12 @@
+.git
+.github
+main
+phalanx
+bin/
+dist/
+certs/
+*.key
+*.crt
+*.pem
+*.test
+coverage.*
