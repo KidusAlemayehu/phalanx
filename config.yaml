@@ -1,5 +1,5 @@
 listen_addr: ":8443"
-backends:
+services:
   "service1.local": "localhost:8081"
   "service2.local": "localhost:8082"
 tls:
