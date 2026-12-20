@@ -1,124 +1,42 @@
 package proxy
 
 import (
-	"crypto/tls"
+	"context"
 	"fmt"
-	"io"
-	"log"
 	"net"
-	"time"
 
 	"github.com/KidusAlemayehu/phalanx/internal/cert"
 	"github.com/KidusAlemayehu/phalanx/internal/config"
+	"github.com/KidusAlemayehu/phalanx/internal/listener"
+	"github.com/KidusAlemayehu/phalanx/internal/router"
 )
 
-const (
-	defaultHandshaketimeout = 10 * time.Second
-	defaultDialTimeout      = 5 * time.Second
-)
-
+// Start runs the proxy using cfg until ctx is cancelled or the listener closes.
 func Start(cfg *config.Config) error {
-	tlsConfig, err := cert.LoadTLSConfig(cfg)
+	return Serve(context.Background(), cfg)
+}
 
+// Serve binds cfg.ListenAddr and serves connections until ctx is cancelled, then drains gracefully.
+func Serve(ctx context.Context, cfg *config.Config) error {
+	certMgr, err := cert.NewManager(cfg.TLS)
 	if err != nil {
+		return fmt.Errorf("initialize certificate manager: %w", err)
+	}
+
+	r := router.NewRouter(cfg.EffectiveRoutes())
+	srv := listener.NewServer(cfg, r, certMgr)
+
+	ln, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("listen on %s: %w", cfg.ListenAddr, err)
+	}
+
+	serveErr := srv.Serve(ctx, ln)
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.Limits.DrainTimeout)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil && serveErr == nil {
 		return err
 	}
-
-	listener, err := tls.Listen("tcp", cfg.ListenAddr, tlsConfig)
-
-	if err != nil {
-		return fmt.Errorf("Couldn't listen to tcp addr")
-	}
-
-	defer listener.Close()
-
-	for {
-		clientConn, err := listener.Accept()
-
-		if err != nil {
-			log.Printf("Error accepting tcp connections: %v", err)
-			continue
-		}
-		go handleTCPConnection(clientConn, cfg)
-	}
-}
-
-func handleTCPConnection(clientConn net.Conn, cfg *config.Config) {
-	defer clientConn.Close()
-
-	tlsConn, ok := clientConn.(*tls.Conn)
-	if !ok {
-		log.Printf("Expected a TLS connection")
-		return
-	}
-
-	if err := clientConn.SetDeadline(time.Now().Add(defaultHandshaketimeout)); err != nil {
-		log.Printf("Failed to set deadline for TLS handshake: %v", err)
-		return
-	}
-
-	if err := tlsConn.Handshake(); err != nil {
-		log.Printf("TLS handshake failed: %v", err)
-		return
-	}
-
-	if err := clientConn.SetDeadline(time.Time{}); err != nil {
-		log.Printf("Failed to reset deadline after TLS handshake: %v", err)
-		return
-	}
-
-	serverName := tlsConn.ConnectionState().ServerName
-	serviceAddr, ok := cfg.Services[serverName]
-	if !ok {
-		log.Printf("No backend found for SNI: %s", serverName)
-		return
-	}
-
-	backendConn, err := net.DialTimeout("tcp", serviceAddr, defaultDialTimeout)
-
-	if err != nil {
-		log.Printf("Failed to reach backend app for SNI %s at %s: %v", serverName, serviceAddr, err)
-		return
-	}
-
-	defer backendConn.Close()
-
-	done := make(chan struct{}, 2)
-
-	go func() {
-		_, err := io.Copy(backendConn, tlsConn)
-		if err != nil {
-			if !isExpectedCloseError(err) {
-				log.Printf("stream connection to backend error %v", err)
-			}
-		}
-		done <- struct{}{}
-	}()
-
-	go func() {
-		_, err := io.Copy(tlsConn, backendConn)
-
-		if err != nil {
-			log.Printf("stream connection to client error %v", err)
-		}
-		done <- struct{}{}
-	}()
-
-	<-done
-}
-
-func isExpectedCloseError(err error) bool {
-	if err == nil {
-		return false
-	}
-
-	if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-		return true
-	}
-
-	if err == io.EOF {
-		return true
-	}
-
-	return false
+	return serveErr
 }
