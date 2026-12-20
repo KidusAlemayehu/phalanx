@@ -22,7 +22,7 @@ var (
 	commit  = "none"
 )
 
-var exitFunc = os.Exit
+//var exitFunc = os.Exit
 
 func main() {
 	os.Exit(run(os.Args[1:]))
